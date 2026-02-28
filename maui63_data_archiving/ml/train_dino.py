@@ -14,7 +14,7 @@ from albumentations.core.transforms_interface import DualTransform
 from torch.utils.data import ConcatDataset, DataLoader
 from transformers import AutoModel, AutoProcessor
 
-from maui63_data_archiving.dataset import FrameDataset
+from maui63_data_archiving.image_source.dataset import FrameDataset
 from maui63_data_archiving.ml.dataset import CocoDataset
 
 
@@ -489,7 +489,9 @@ if __name__ == "__main__":
     tile_size = 512
 
     # 1. Init DataModule
-    dm = CocoDataModule(data_dir=external_dir, batch_size=4, model_name=model_name, tile_size=tile_size)
+    dm = CocoDataModule(
+        data_dir=external_dir, batch_size=4, model_name=model_name, tile_size=tile_size
+    )
 
     # 2. Init Model
     # pos_weight=5.0 to penalize false negatives 5x more than false positives
@@ -526,7 +528,10 @@ if __name__ == "__main__":
     if os.path.exists(maui_data_path):
         callbacks.append(
             LogFlaggedImagesCallback(
-                data_path=maui_data_path, num_images=16, threshold=0.5, tile_size=tile_size
+                data_path=maui_data_path,
+                num_images=16,
+                threshold=0.5,
+                tile_size=tile_size,
             )
         )
         print(f"Added LogFlaggedImagesCallback using {maui_data_path}")

@@ -2,7 +2,7 @@
 
 import os
 from torch.utils.data.dataset import ConcatDataset, Subset
-from maui63_data_archiving.dataset import FrameDataset
+from maui63_data_archiving.image_source.dataset import FrameDataset
 import albumentations as A
 import cv2
 
@@ -12,31 +12,34 @@ import cv2
 # Maybe it's easier to just use maui63 data.
 # One challenge with maui63 data is making sure we don't feed any data with objects
 
+
 def get_concat_dataset(folder):
     files = [os.path.join(folder, file) for file in os.listdir(folder)]
 
-    return ConcatDataset([
-        FrameDataset(
-            file,
-
-            # TODO: Each video has a different scale / zoom so we probably want to adjust this so the tiles are about the size we want
-            # Less of an issue once we start using maui data maybe? Though different altitude flights might cause scale issues, maybe it shouldn't be sensitive to scale
-            tile_size=1024,
-
-            # Resize the tiles to a specific shape
-            transform=A.Compose(
-                [
-                    A.Resize(
-                        height=256,
-                        width=256,
-                        interpolation=cv2.INTER_LINEAR,
-                        mask_interpolation=cv2.INTER_NEAREST,
-                        p=1.0
-                    )
-                ],
+    return ConcatDataset(
+        [
+            FrameDataset(
+                file,
+                # TODO: Each video has a different scale / zoom so we probably want to adjust this so the tiles are about the size we want
+                # Less of an issue once we start using maui data maybe? Though different altitude flights might cause scale issues, maybe it shouldn't be sensitive to scale
+                tile_size=1024,
+                # Resize the tiles to a specific shape
+                transform=A.Compose(
+                    [
+                        A.Resize(
+                            height=256,
+                            width=256,
+                            interpolation=cv2.INTER_LINEAR,
+                            mask_interpolation=cv2.INTER_NEAREST,
+                            p=1.0,
+                        )
+                    ],
+                ),
             )
-        ) for file in files
-    ])
+            for file in files
+        ]
+    )
+
 
 # TODO: Some of these videos do have people/seagulls in them, those should probably be flagged
 train_dataset = get_concat_dataset("../test_data/train_videos")
@@ -63,10 +66,8 @@ max_samples = 150
 train_subset = Subset(
     dataset=train_dataset,
     indices=np.random.choice(
-        len(train_dataset),
-        size=min(max_samples, len(train_dataset)),
-        replace=False
-    )
+        len(train_dataset), size=min(max_samples, len(train_dataset)), replace=False
+    ),
 )
 
 # Output the dataset to a folder

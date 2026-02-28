@@ -85,6 +85,7 @@ class CocoDataset(torch.utils.data.Dataset):
         annotations_file="_annotations.coco.json",
         transforms=None,
         cache_masks=True,
+        include_masks=True,
         max_cache_size=0.25,  # So we don't fill up memory too much, store slowest masks (0-1 for percentage)
     ):
         self.dataset_dir = dataset_dir
@@ -93,6 +94,7 @@ class CocoDataset(torch.utils.data.Dataset):
         self.transforms = transforms
 
         self.cache_masks = cache_masks
+        self.include_masks = include_masks
 
         # Convert float to int based on dataset size
         if max_cache_size <= 1:
@@ -127,36 +129,45 @@ class CocoDataset(torch.utils.data.Dataset):
 
         # Get or create mask
         h, w = image.shape[:2]
-        if self.cache_masks:
-            if idx in self._mask_cache:
-                instance_mask = self._mask_cache[idx]
-            else:
-                # Time the mask creation
-                start = time.perf_counter()
-                instance_mask = self._create_mask_optimized(annotations, h, w)
-                elapsed = time.perf_counter() - start
-
-                # Add to cache using a Min-Heap to maintain the "Slowest K" items
-                # Overhead: O(log N) to insert/evict instead of O(N)
-                if len(self._mask_cache) < self.max_cache_size:
-                    self._mask_cache[idx] = instance_mask
-                    heapq.heappush(self._mask_priority_heap, (elapsed, idx))
+        instance_mask = None
+        if self.include_masks:
+            if self.cache_masks:
+                if idx in self._mask_cache:
+                    instance_mask = self._mask_cache[idx]
                 else:
-                    # Peek at the fastest mask currently in our cache
-                    fastest_in_cache_time, fastest_idx = self._mask_priority_heap[0]
+                    # Time the mask creation
+                    start = time.perf_counter()
+                    instance_mask = self._create_mask_optimized(annotations, h, w)
+                    elapsed = time.perf_counter() - start
 
-                    if elapsed > fastest_in_cache_time:
-                        # The new mask is slower than our fastest cached mask, swap them
-                        heapq.heapreplace(self._mask_priority_heap, (elapsed, idx))
-                        del self._mask_cache[fastest_idx]
+                    # Add to cache using a Min-Heap to maintain the "Slowest K" items
+                    # Overhead: O(log N) to insert/evict instead of O(N)
+                    if len(self._mask_cache) < self.max_cache_size:
                         self._mask_cache[idx] = instance_mask
-                    # else: new mask is faster than everything in cache, don't store it
+                        heapq.heappush(self._mask_priority_heap, (elapsed, idx))
+                    else:
+                        # Peek at the fastest mask currently in our cache
+                        fastest_in_cache_time, fastest_idx = self._mask_priority_heap[0]
+
+                        if elapsed > fastest_in_cache_time:
+                            # The new mask is slower than our fastest cached mask, swap them
+                            heapq.heapreplace(self._mask_priority_heap, (elapsed, idx))
+                            del self._mask_cache[fastest_idx]
+                            self._mask_cache[idx] = instance_mask
+                        # else: new mask is faster than everything in cache, don't store it
+            else:
+                instance_mask = self._create_mask_optimized(annotations, h, w)
         else:
-            instance_mask = self._create_mask_optimized(annotations, h, w)
+            # Return a dummy mask if masks are not requested
+            instance_mask = np.zeros((h, w), dtype=np.int32)
 
         result = {"image": image, "id": image_info["id"]}
-        if self.cache_masks:
+        if self.include_masks:
             result["masks"] = instance_mask
+        else:
+            result["masks"] = (
+                instance_mask  # Still include it as zero for compatibility
+            )
 
         # Add basic detection info (will be overwritten by transforms if they exist)
         result["bboxes"] = [ann["bbox"] for ann in annotations]
@@ -173,18 +184,30 @@ class CocoDataset(torch.utils.data.Dataset):
         if not annotations:
             return instance_mask
 
-        # Filter out annotations without segmentation
-        segmentations = [
-            ann["segmentation"] for ann in annotations if "segmentation" in ann
-        ]
-        valid_anns = [ann for ann in annotations if "segmentation" in ann]
+        # Filter out annotations without segmentation or with unsupported formats
+        # pycocotools.mask.frPyObjects expects a list of polygons (list of float lists)
+        valid_segmentations = []
+        valid_anns = []
+        for ann in annotations:
+            if "segmentation" in ann and ann["segmentation"]:
+                seg = ann["segmentation"]
+                # Standard COCO polygon is a list of lists of floats
+                if isinstance(seg, list):
+                    valid_segmentations.append(seg)
+                    valid_anns.append(ann)
+                # If it's a dict, it might be RLE (pycocotools handles this differently)
+                # But here we focus on fixing the polygon crash
 
-        if not segmentations:
+        if not valid_segmentations:
             return instance_mask
 
         # pycocotools can batch process segmentations
-        rles = coco_mask.frPyObjects(segmentations, h, w)
-        masks = coco_mask.decode(rles)  # Returns (h, w, n)
+        try:
+            rles = coco_mask.frPyObjects(valid_segmentations, h, w)
+            masks = coco_mask.decode(rles)  # Returns (h, w, n)
+        except Exception as e:
+            print(f"Warning: pycocotools failed for some segmentations: {e}")
+            return instance_mask
 
         if len(masks.shape) == 3:
             for i, ann in enumerate(valid_anns):

@@ -92,6 +92,7 @@ ml = [
   "grad-cam",
   "torchmetrics",
   "rfdetr",
+  "sahi",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,23 +1,31 @@
-from torch.utils.data import Dataset, DataLoader
-from maui63_data_archiving.image_source.video import VideoSource
-from maui63_data_archiving.image_source.folder import FolderSource
-from lightning.pytorch import LightningDataModule
-from anomalib.data.datamodules.base.image import AnomalibDataModule
-from anomalib.data.datasets.base.image import AnomalibDataset
-import warnings
-import numpy as np
+import tempfile
+import hashlib
 from pathlib import Path
+from typing import Optional, Union
+
+import numpy as np
+from torch.utils.data import Dataset
+from tqdm import tqdm
+
+from maui63_data_archiving.image_source.folder import FolderSource
+from maui63_data_archiving.image_source.video import VideoSource
 
 
 # TODO: There's no reason why this can only handle video sources, could also handle folder sources
-import numpy as np
-from torch.utils.data import Dataset
-from pathlib import Path
+
 
 # TODO: Integrate a labeling pipeline where we can include masks
 # Should also default to an empty mask so we don't have to label most images, just those with "anomalies"
 class FrameDataset(Dataset):
-    def __init__(self, data_path, tile_size: int=None, transform=None, labels=None):
+    def __init__(
+        self,
+        data_path: Union[str, Path],
+        tile_size: int = None,
+        transform=None,
+        labels=None,
+        use_cache: bool = False,
+        cache_dir: Optional[Union[str, Path]] = None,
+    ):
         source = Path(data_path)
         if source.is_dir():
             self.source = FolderSource(source, pattern="*")
@@ -25,7 +33,7 @@ class FrameDataset(Dataset):
             # TODO: Preloading/caching frames would probably help a lot on the video data
             self.source = VideoSource(source)
         else:
-            raise FileExistsError(source)
+            raise FileNotFoundError(source)
 
         self.framecount = len(self.source)
         self.transform = transform
@@ -51,10 +59,25 @@ class FrameDataset(Dataset):
             self.tiles_per_frame = 1
             self.stride_x = self.stride_y = 0
 
+        self.use_cache = use_cache
+        if self.use_cache:
+            if cache_dir:
+                self.cache_dir = Path(cache_dir)
+            else:
+                path_hash = hashlib.md5(str(source.absolute()).encode()).hexdigest()[:8]
+                self.cache_dir = (
+                    Path(tempfile.gettempdir())
+                    / "maui63_tiles"
+                    / f"{source.stem}_{path_hash}"
+                )
+
+            self.cache_dir = self.cache_dir / f"tile_{tile_size or 'none'}"
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+
     def __len__(self):
         return self.framecount * self.tiles_per_frame
 
-    def __getitem__(self, idx):
+    def _get_tile(self, idx):
         frame_idx = idx // self.tiles_per_frame
         tile_idx = idx % self.tiles_per_frame
 
@@ -76,10 +99,42 @@ class FrameDataset(Dataset):
             tile = frame[y0:y1, x0:x1, :]
         else:
             tile = frame
+        return tile
+
+    def cache_all(self):
+        """Pre-tiles all images and saves them to the cache directory."""
+        if not self.use_cache:
+            raise ValueError("Cache is not enabled. Initialize with use_cache=True.")
+
+        print(f"Caching {len(self)} tiles to {self.cache_dir}...")
+        for idx in tqdm(range(len(self))):
+            cache_file = self.cache_dir / f"{idx:08d}.npy"
+            if not cache_file.exists():
+                tile = self._get_tile(idx)
+                np.save(cache_file, tile)
+
+    def __getitem__(self, idx):
+        if self.use_cache:
+            cache_file = self.cache_dir / f"{idx:08d}.npy"
+            if cache_file.exists():
+                try:
+                    tile = np.load(cache_file)
+                except Exception:
+                    tile = self._get_tile(idx)
+                    np.save(cache_file, tile)
+            else:
+                tile = self._get_tile(idx)
+                np.save(cache_file, tile)
+        else:
+            tile = self._get_tile(idx)
 
         # TODO: This is problematic for the cut up images, need actual labels from CVAT/Seaspotter or similar
         # If labels is an iterable use the index, if it's an int use that, if it's none return 0
-        label = self.labels[idx] if isinstance(self.labels, (list, tuple)) else self.labels or 0
+        label = (
+            self.labels[idx]
+            if isinstance(self.labels, (list, tuple))
+            else self.labels or 0
+        )
         out = {"image": tile, "label": label}
 
         if self.transform:

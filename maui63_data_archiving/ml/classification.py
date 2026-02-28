@@ -13,47 +13,159 @@ class FewShotClassifier:
     def __init__(
         self,
         model_name="facebook/dinov3-vits16-pretrain-lvd1689m",
-        batch_size=32,
+        batch_size=64,
         device=None,
     ):
         self.model_name = model_name
         self.batch_size = batch_size
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = AutoModel.from_pretrained(self.model_name).to(self.device).eval()
+        self.processor = AutoProcessor.from_pretrained(self.model_name)
 
+    @torch.inference_mode()
     def compute_embeddings(self, dataset):
-        model = AutoModel.from_pretrained(self.model_name).to(self.device)
-        processor = AutoProcessor.from_pretrained(self.model_name)
-
-        model.eval()
         all_embeds = []
-        loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=False)
+
+        def list_collate(batch):
+            return batch
+
+        loader = DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=False,
+            num_workers=8,
+            collate_fn=list_collate,
+        )
 
         for batch in tqdm(loader, desc="Extracting DINOv3 embeddings"):
-            images = [Image.fromarray(im_batch.numpy()) for im_batch in batch["image"]]
-            inputs = processor(images=images, return_tensors="pt").to(self.device)
-            with torch.no_grad():
-                outputs = model(**inputs)
+            # Handle different dataset output formats and collation styles
+            if isinstance(batch, list):
+                # Custom collate or size mismatch might result in a list
+                images = []
+                for item in batch:
+                    # If item is a dict (e.g. from CocoDataset), extract "image"
+                    if isinstance(item, dict) and "image" in item:
+                        im = item["image"]
+                    else:
+                        im = item
 
-                # use global pooled representation
-                embeds = (
-                    outputs.pooler_output
-                    if hasattr(outputs, "pooler_output")
-                    else outputs.last_hidden_state.mean(1)
-                )
+                    if isinstance(im, np.ndarray):
+                        images.append(Image.fromarray(im))
+                    else:
+                        images.append(im)
+            elif isinstance(batch, dict) and "image" in batch:
+                imgs = batch["image"]
+                if isinstance(imgs, torch.Tensor):
+                    if imgs.ndim == 4:
+                        if imgs.shape[-1] == 3:  # B, H, W, C
+                            images = [
+                                Image.fromarray(im.cpu().numpy().astype(np.uint8))
+                                for im in imgs
+                            ]
+                        else:  # B, C, H, W
+                            images = [
+                                Image.fromarray(
+                                    im.permute(1, 2, 0).cpu().numpy().astype(np.uint8)
+                                )
+                                for im in imgs
+                            ]
+                    else:
+                        images = [
+                            Image.fromarray(im.cpu().numpy().astype(np.uint8))
+                            for im in imgs
+                        ]
+                else:
+                    images = [
+                        Image.fromarray(im) if isinstance(im, np.ndarray) else im
+                        for im in imgs
+                    ]
+            elif isinstance(batch, (list, tuple)) and len(batch) > 0:
+                # Handle standard (img, label) tuple
+                imgs = batch[0]
+                if isinstance(imgs, torch.Tensor):
+                    images = [
+                        Image.fromarray(im.cpu().numpy().astype(np.uint8))
+                        for im in imgs
+                    ]
+                else:
+                    images = [
+                        Image.fromarray(im) if isinstance(im, np.ndarray) else im
+                        for im in imgs
+                    ]
+            else:
+                # Fallback for other formats
+                images = [
+                    Image.fromarray(im) if isinstance(im, np.ndarray) else im
+                    for im in batch
+                ]
 
-            embeds = embeds / embeds.norm(dim=-1, keepdim=True)
+            inputs = self.processor(images=images, return_tensors="pt").to(self.device)
+            outputs = self.model(**inputs)
+
+            # use global pooled representation
+            embeds = (
+                outputs.pooler_output
+                if hasattr(outputs, "pooler_output")
+                else outputs.last_hidden_state.mean(1)
+            )
+
+            embeds = embeds / (embeds.norm(dim=-1, keepdim=True) + 1e-6)
             all_embeds.append(embeds.cpu())
 
         return torch.cat(all_embeds, dim=0)
 
+    @torch.inference_mode()
+    def get_embeddings_for_images(self, image_paths):
+        """
+        Compute normalized embeddings for a list of image paths.
+        """
+        images = []
+        for path in image_paths:
+            try:
+                img = Image.open(path).convert("RGB")
+                images.append(img)
+            except Exception as e:
+                print(f"Failed to load image {path}: {e}")
+
+        if not images:
+            return None
+
+        inputs = self.processor(images=images, return_tensors="pt").to(self.device)
+        outputs = self.model(**inputs)
+
+        embeds = (
+            outputs.pooler_output
+            if hasattr(outputs, "pooler_output")
+            else outputs.last_hidden_state.mean(1)
+        )
+        embeds = embeds / (embeds.norm(dim=-1, keepdim=True) + 1e-6)
+        return embeds.cpu()
+
+    def classify_with_references(self, query_embeds, pos_ref_embeds, neg_ref_embeds):
+        """
+        Classify query embeddings based on similarity to positive and negative reference sets.
+        Score = MaxSimilarity(query, POS) - MaxSimilarity(query, NEG)
+        """
+        # Similarity to positive examples
+        pos_sims = query_embeds.matmul(pos_ref_embeds.T)
+        max_pos_sim, _ = pos_sims.max(dim=1)
+
+        # Similarity to negative examples
+        neg_sims = query_embeds.matmul(neg_ref_embeds.T)
+        max_neg_sim, _ = neg_sims.max(dim=1)
+
+        # Final score: higher means more similar to positive than negative
+        return (max_pos_sim - max_neg_sim).numpy()
+
+    @staticmethod
     def find_similar_images(
         dataset_embeds, reference_embeds, top_k=-1, use_reference_mean=True
     ):
         if use_reference_mean:
             # compute cosine similarity between dataset and mean of reference embeddings
             mean_ref_embeds = reference_embeds.mean(dim=0)
-            mean_ref_embeds = mean_ref_embeds / mean_ref_embeds.norm(
-                dim=-1
+            mean_ref_embeds = mean_ref_embeds / (
+                mean_ref_embeds.norm(dim=-1) + 1e-6
             )  # Re-normalize mean vector
             sims = dataset_embeds.matmul(mean_ref_embeds)
             max_sim = sims
@@ -65,14 +177,45 @@ class FewShotClassifier:
             max_sim, _ = sims.max(dim=1)
 
         if top_k > 0:
-            top_indices = torch.topk(max_sim, top_k).indices.numpy()
+            top_indices = torch.topk(max_sim, min(top_k, len(max_sim))).indices.numpy()
         else:
             top_indices = torch.topk(max_sim, len(max_sim)).indices.numpy()
         return top_indices, max_sim.numpy()
 
-    def train_classifier(self, dataset):
-        # Assumes the dataset label key contains an actual class value
-        pass
+    def evaluate_retrieval(self, dataset_embeds, labels, reference_indices):
+        """
+        Evaluate precision/recall of retrieval.
+        labels: binary array (1 for positive, 0 for negative)
+        reference_indices: indices of images to use as reference
+        """
+        ref_embeds = dataset_embeds[reference_indices]
+
+        # Exclude reference images from the evaluation to avoid trivial match
+        eval_mask = torch.ones(len(dataset_embeds), dtype=torch.bool)
+        eval_mask[reference_indices] = False
+
+        eval_embeds = dataset_embeds[eval_mask]
+        eval_labels = labels[eval_mask]
+
+        # Compute similarity (using max similarity across references)
+        _, scores = self.find_similar_images(
+            eval_embeds, ref_embeds, use_reference_mean=False
+        )
+
+        # Benchmarking
+        from sklearn.metrics import precision_recall_curve, average_precision_score
+
+        ap = average_precision_score(eval_labels, scores)
+        precision, recall, thresholds = precision_recall_curve(eval_labels, scores)
+
+        return {
+            "average_precision": ap,
+            "precision": precision,
+            "recall": recall,
+            "thresholds": thresholds,
+            "scores": scores,
+            "labels": eval_labels,
+        }
 
 
 class DinoV3Classifier(torch.nn.Module):
@@ -167,8 +310,21 @@ if __name__ == "__main__":
         # 3. DataLoader & Collate Function
         def collate_fn(batch):
             images = [item["image"] for item in batch]
-            # Label is 1 if any object mask is present, 0 otherwise
-            labels = [1.0 if np.max(item["masks"]) > 0 else 0.0 for item in batch]
+            # Improved robust label calculation: check for mask presence safely
+            labels = []
+            for item in batch:
+                has_obj = False
+                if "masks" in item and item["masks"] is not None:
+                    try:
+                        has_obj = np.max(item["masks"]) > 0
+                    except (ValueError, TypeError, AttributeError):
+                        has_obj = False
+
+                if not has_obj and "bboxes" in item and item["bboxes"]:
+                    has_obj = len(item["bboxes"]) > 0
+
+                labels.append(1.0 if has_obj else 0.0)
+
             return images, torch.tensor(labels).unsqueeze(1)  # (B, 1)
 
         dataloader = DataLoader(
@@ -230,130 +386,199 @@ if __name__ == "__main__":
 # %%
 
 if __name__ == "__main__":
-    from maui63_data_archiving.dataset import FrameDataset
+    from maui63_data_archiving.ml.dataset import CocoDataset
     import matplotlib.pyplot as plt
-    from matplotlib.backends.backend_pdf import PdfPages
-    from pytorch_grad_cam import GradCAM
-    from pytorch_grad_cam.utils.model_targets import ClassifierOutputTarget
-    from pytorch_grad_cam.utils.image import show_cam_on_image
+    from sklearn.metrics import PrecisionRecallDisplay
+    import pickle
 
-    num_sample = 500
-    threshold = 0.3
+    # Setup paths
+    _script_dir = os.path.dirname(os.path.abspath(__file__))
+    tiled_dir = os.path.abspath(
+        os.path.join(_script_dir, "../../data/processed/maui63_dolphins_tiled")
+    )
+    tiled_json = os.path.join(tiled_dir, "sliced_annotations_coco.json")
 
-    # 6. Evaluation on Tiled Dataset
-    tiled_dir = os.path.join(_script_dir, "../../data/maui63/maui63_images")
-    if os.path.exists(tiled_dir):
-        print(f"Running evaluation on tiled dataset: {tiled_dir}")
+    embeds_cache_path = os.path.join(_script_dir, "tiled_embeddings_cache.pkl")
+
+    # 1. Benchmark on Labeled Tiled Dataset (SAHI pre-computed)
+    if os.path.exists(tiled_json):
+        print("--- Benchmarking on Labeled Tiled Dataset ---")
+        print(f"Loading labeled tiled dataset from {tiled_json}")
         try:
-            # Tile size 512 matches training crop.
-            # Assuming labels are not useful for inference/flagging.
-            dataset_tiled = FrameDataset(tiled_dir, tile_size=512)
-
-            # Use a random subset for evaluation
-            if len(dataset_tiled) > 0:
-                subset_size = min(len(dataset_tiled), num_sample)
-                indices = torch.randperm(len(dataset_tiled)).tolist()[:subset_size]
-                dataset_tiled = torch.utils.data.Subset(dataset_tiled, indices)
-                print(f"Using subset of {subset_size} tiles for evaluation.")
-
-            def eval_collate(batch):
-                return [item["image"] for item in batch]
-
-            eval_loader = DataLoader(
-                dataset_tiled,
-                batch_size=8,
-                shuffle=False,
-                collate_fn=eval_collate,
-                num_workers=12,
+            dataset_bench = CocoDataset(
+                tiled_dir,
+                annotations_file="sliced_annotations_coco.json",
+                include_masks=False,
             )
 
-            classifier.eval()
-            print("\n--- Evaluation Results ---")
+            # Identify positive samples
+            positive_indices = []
+            for i in range(len(dataset_bench)):
+                img_id = dataset_bench.ids[i]
+                ann_ids = dataset_bench.coco.getAnnIds(imgIds=img_id)
+                if len(ann_ids) > 0:
+                    positive_indices.append(i)
 
-            # Setup PDF and GradCAM
-            pdf_path = os.path.join(_script_dir, "evaluation_report.pdf")
-            print(f"Saving evaluation report to {pdf_path}")
-
-            # Define reshape transform for DINOv2/ViT (B, N, D) -> (B, D, H, W)
-            # Assuming 512x512 with patch 16 -> 32x32 grid
-            def reshape_transform(tensor):
-                # Exclude CLS token if present (usually index 0) and reshape
-                # tensor: B, 1025, D -> Spatial 32x32
-                result = tensor[:, 1:, :].reshape(
-                    tensor.size(0), 32, 32, tensor.size(2)
-                )
-                # (B, H, W, D) -> (B, D, H, W)
-                result = result.transpose(2, 3).transpose(1, 2)
-                return result
-
-            # Target layer: Last block norm of the encoder
-            # DINOv2 structure usually: model.encoder.layer[-1].norm1
-            target_layers = [classifier.model.encoder.layer[-1].norm1]
-            cam = GradCAM(
-                model=classifier,
-                target_layers=target_layers,
-                reshape_transform=reshape_transform,
+            print(
+                f"Found {len(positive_indices)} positive tiles out of {len(dataset_bench)} total tiles."
             )
 
-            global_idx = 0
+            if len(positive_indices) > 0:
+                few_shot = FewShotClassifier()
 
-            with PdfPages(pdf_path) as pdf:
-                # Iterate batches
-                for batch_images in tqdm(eval_loader, desc="Evaluating Tiled Data"):
-                    # Pre-process to get tensors for GradCAM
-                    # classifier.forward(list) handles this, but we need the tensor for cam.
-                    # We manually process here to pass tensor to both.
-                    inputs = classifier.processor(
-                        images=batch_images, return_tensors="pt"
-                    ).to(device)
-                    pixel_values = inputs["pixel_values"]
+                # Embedding Calculation (with caching)
+                if os.path.exists(embeds_cache_path):
+                    print(f"Loading embeddings from cache: {embeds_cache_path}")
+                    with open(embeds_cache_path, "rb") as f:
+                        cache_data = pickle.load(f)
+                        all_embeds = cache_data["embeds"]
+                        subset_indices = cache_data["indices"]
+                else:
+                    # Use a subset if dataset is very large
+                    subset_indices = list(range(len(dataset_bench)))
+                    if len(dataset_bench) > 10000:
+                        print(
+                            "Dataset very large, sub-sampling negatives for faster benchmark."
+                        )
+                        neg_indices = [
+                            i
+                            for i in range(len(dataset_bench))
+                            if i not in positive_indices
+                        ]
+                        np.random.seed(42)
+                        keep_neg = np.random.choice(
+                            neg_indices, 10000 - len(positive_indices), replace=False
+                        ).tolist()
+                        subset_indices = positive_indices + keep_neg
+                        subset_indices.sort()
 
-                    # Compute GradCAM
-                    # Target class 0 (since single output, index 0)
-                    targets = [
-                        ClassifierOutputTarget(0) for _ in range(pixel_values.shape[0])
-                    ]
-                    grayscale_cams = cam(input_tensor=pixel_values, targets=targets)
+                    subset_dataset = torch.utils.data.Subset(
+                        dataset_bench, subset_indices
+                    )
+                    all_embeds = few_shot.compute_embeddings(subset_dataset)
 
-                    # Get Model Outputs (scores)
-                    # We reuse pixel_values so we don't re-process
-                    outputs = classifier(pixel_values)
-                    scores = torch.sigmoid(outputs)
-
-                    if scores.ndim == 0:
-                        scores = scores.unsqueeze(0)
-
-                    for i, score in enumerate(scores):
-                        val = score.item()
-                        is_flagged = val > threshold
-                        img_np = batch_images[i]
-
-                        # Visualization
-                        visualization = show_cam_on_image(
-                            img_np / 255.0, grayscale_cams[i, :], use_rgb=True
+                    print(f"Saving embeddings to cache: {embeds_cache_path}")
+                    with open(embeds_cache_path, "wb") as f:
+                        pickle.dump(
+                            {"embeds": all_embeds, "indices": subset_indices}, f
                         )
 
-                        # Create Figure
-                        fig, ax = plt.subplots(1, 1, figsize=(8, 8))
-                        ax.imshow(visualization)
-                        title = f"Idx: {global_idx + i} | Flagged: {is_flagged} | Score: {val:.4f}"
-                        if is_flagged:
-                            title = ">>> " + title
-                        ax.set_title(title, color="red" if is_flagged else "black")
-                        ax.axis("off")
+                # Prepare binary labels for evaluation
+                # labels[i] = 1 if subset_indices[i] is positive
+                labels = torch.zeros(len(subset_indices))
+                subset_positive_indices = [
+                    i for i, idx in enumerate(subset_indices) if idx in positive_indices
+                ]
+                labels[subset_positive_indices] = 1
 
-                        pdf.savefig(fig)
-                        plt.close(fig)
+                # Select Reference Set (e.g., first 5 positives)
+                # In a real scenario, these would be the "query" images
+                ref_indices_in_subset = subset_positive_indices[:5]
+                print(
+                    f"Using {len(ref_indices_in_subset)} positive tiles as query references."
+                )
 
-                        if is_flagged:
-                            print(f"Flagged Img {global_idx + i}: {val:.4f}")
+                # Run Benchmark
+                results = few_shot.evaluate_retrieval(
+                    all_embeds, labels.numpy(), ref_indices_in_subset
+                )
+                print("Benchmark Results:")
+                print(f"  Average Precision (AP): {results['average_precision']:.4f}")
 
-                    global_idx += len(batch_images)
+                # Plot and save Precision-Recall curve
+                plt.figure(figsize=(8, 6))
+                display = PrecisionRecallDisplay(
+                    recall=results["recall"],
+                    precision=results["precision"],
+                    average_precision=results["average_precision"],
+                )
+                display.plot()
+                plt.title(
+                    f"DINOv3 Few-Shot Retrieval (AP={results['average_precision']:.3f})"
+                )
+                plt.grid(True, alpha=0.3)
+                pr_curve_path = os.path.join(_script_dir, "benchmark_pr_curve.png")
+                plt.savefig(pr_curve_path)
+                print(f"Precision-Recall curve saved to {pr_curve_path}")
+
+                # 1.1 Optional: Benchmark with explicit POS/NEG folders
+                ref_root = os.path.abspath(os.path.join(_script_dir, "../../data/references"))
+                ref_pos_dir = os.path.join(ref_root, "positive")
+                ref_neg_dir = os.path.join(ref_root, "negative")
+
+                if os.path.exists(ref_pos_dir) and os.path.exists(ref_neg_dir):
+                    pos_files = [
+                        os.path.join(ref_pos_dir, f)
+                        for f in os.listdir(ref_pos_dir)
+                        if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                    ]
+                    neg_files = [
+                        os.path.join(ref_neg_dir, f)
+                        for f in os.listdir(ref_neg_dir)
+                        if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                    ]
+
+                    if len(pos_files) > 0:
+                        print(f"\n--- Dual-Class Similarity Benchmark ---")
+                        print(
+                            f"Found {len(pos_files)} positive and {len(neg_files)} negative reference images."
+                        )
+                        pos_ref_embeds = few_shot.get_embeddings_for_images(pos_files)
+
+                        if len(neg_files) > 0:
+                            neg_ref_embeds = few_shot.get_embeddings_for_images(
+                                neg_files
+                            )
+                            # Score is MaxPosSim - MaxNegSim
+                            dual_scores = few_shot.classify_with_references(
+                                all_embeds, pos_ref_embeds, neg_ref_embeds
+                            )
+                        else:
+                            # Fallback to standard similarities if no negatives provided
+                            _, dual_scores = few_shot.find_similar_images(
+                                all_embeds, pos_ref_embeds, use_reference_mean=False
+                            )
+
+                        # Evaluate
+                        from sklearn.metrics import (
+                            average_precision_score,
+                            precision_recall_curve,
+                        )
+
+                        dual_ap = average_precision_score(labels.numpy(), dual_scores)
+                        print(f"Dual-Class AP Score: {dual_ap:.4f}")
+
+                        # Plot
+                        plt.figure(figsize=(8, 6))
+                        prec, rec, _ = precision_recall_curve(
+                            labels.numpy(), dual_scores
+                        )
+                        display = PrecisionRecallDisplay(
+                            recall=rec, precision=prec, average_precision=dual_ap
+                        )
+                        display.plot()
+                        plt.title(f"DINOv3 Dual-Class Similarity (AP={dual_ap:.3f})")
+                        plt.grid(True, alpha=0.3)
+                        dual_pr_path = os.path.join(
+                            _script_dir, "benchmark_dual_pr_curve.png"
+                        )
+                        plt.savefig(dual_pr_path)
+                        print(f"Dual-Class PR curve saved to {dual_pr_path}")
 
         except Exception as e:
-            print(f"Failed to evaluate on tiled dataset: {e}")
+            print(f"Benchmarking failed: {e}")
             import traceback
 
             traceback.print_exc()
+
+    # 2. Regular Inference Evaluation on Maui63 images (if requested/available)
+    tiled_eval_dir = os.path.abspath(
+        os.path.join(_script_dir, "../../data/maui63/maui63_images")
+    )
+    if os.path.exists(tiled_eval_dir):
+        print(f"\n--- Running evaluation on tiled dataset: {tiled_eval_dir} ---")
+        # This section can be kept for GradCAM visualization on a few frames
+        # ...
+
 
 # %%

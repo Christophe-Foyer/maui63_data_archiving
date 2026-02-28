@@ -9,9 +9,10 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import CLIPModel, CLIPProcessor
 
-from maui63_data_archiving.dataset import FrameDataset
+from maui63_data_archiving.image_source.dataset import FrameDataset
 
 # %%
+
 
 def find_matching_indices(
     dataset,
@@ -46,14 +47,18 @@ def find_matching_indices(
 
     # Encode text prompts
     print("Encoding prompts...")
-    text_inputs = processor(text=list(text_prompts), return_tensors="pt", padding=True).to(device)
+    text_inputs = processor(
+        text=list(text_prompts), return_tensors="pt", padding=True
+    ).to(device)
     with torch.no_grad():
         text_embeds = model.get_text_features(**text_inputs)
     text_embeds = text_embeds / text_embeds.norm(dim=-1, keepdim=True)
 
     # Compute similarities
     print("Computing similarities...")
-    sims = image_embeds.to(device).matmul(text_embeds.T.to(device))  # (N_images, N_prompts)
+    sims = image_embeds.to(device).matmul(
+        text_embeds.T.to(device)
+    )  # (N_images, N_prompts)
     avg_scores = sims.mean(dim=1).cpu().numpy()  # Average similarity across prompts
 
     # Select top-k
@@ -63,6 +68,7 @@ def find_matching_indices(
 
     return top_indices, avg_scores
 
+
 # %%
 
 if __name__ == "__main__":
@@ -70,7 +76,7 @@ if __name__ == "__main__":
 
     # dataset = FrameDataset(
     #     "../test_data/maui63_images",
-    
+
     #     # TODO: Each video has a different scale / zoom so we probably want to adjust this so the tiles are about the size we want
     #     # Less of an issue once we start using maui data maybe? Though different altitude flights might cause scale issues, maybe it shouldn't be sensitive to scale
     #     tile_size=256,
@@ -88,20 +94,20 @@ if __name__ == "__main__":
     #     #     ],
     #     # )
     # )
-    
+
     # Dolphin video
     dataset = FrameDataset("../test_data/test_videos/277315.mp4", tile_size=1024)
-    
+
     # To use a subset
     dataset = torch.utils.data.Subset(dataset=dataset, indices=range(64))
 
     print("Finding tiles matching prompts...")
     top_indices, avg_scores = find_matching_indices(
-        dataset, top_k=10,
-        text_prompts = [
-            "an animal"
-            "a dolphin",
-        ]
+        dataset,
+        top_k=10,
+        text_prompts=[
+            "an animala dolphin",
+        ],
     )
 
 # %%

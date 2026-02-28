@@ -14,17 +14,7 @@ from tqdm import tqdm
 import supervision as sv
 
 from rfdetr import RFDETRBase
-from maui63_data_archiving.dataset import FrameDataset
-
-import warnings
-
-# Filter annoying Torch/Library warnings
-warnings.filterwarnings("ignore", category=UserWarning, message=".*torch.meshgrid.*")
-warnings.filterwarnings(
-    "ignore",
-    category=UserWarning,
-    message=".*non-tuple sequence for multidimensional indexing.*",
-)
+from maui63_data_archiving.image_source.dataset import FrameDataset
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
@@ -126,8 +116,6 @@ class RFDETRMLFlowCallback:
         data_path: str,
         tile_size=640,
         threshold=0.3,
-        search_limit=200,
-        num_flagged_to_log=16,
     ):
         self.model_wrapper = model_wrapper
         self.experiment_name = experiment_name
@@ -135,8 +123,6 @@ class RFDETRMLFlowCallback:
         self.data_path = data_path
         self.tile_size = tile_size
         self.threshold = threshold
-        self.search_limit = search_limit
-        self.num_flagged_to_log = num_flagged_to_log
         self.dataset = None
 
         mlflow.set_tracking_uri(tracking_uri)
@@ -165,7 +151,10 @@ class RFDETRMLFlowCallback:
 
         if self.dataset is None:
             try:
-                self.dataset = FrameDataset(self.data_path, tile_size=self.tile_size)
+                self.dataset = FrameDataset(
+                    self.data_path, tile_size=self.tile_size, use_cache=True
+                )
+                self.dataset.cache_all()
             except Exception as e:
                 logger.warning(f"Could not load evaluation dataset: {e}")
                 return
@@ -173,70 +162,47 @@ class RFDETRMLFlowCallback:
         indices = list(range(len(self.dataset)))
         random.shuffle(indices)
 
+        search_limit = 100
         flagged_tiles = []
 
         box_annotator = sv.BoxAnnotator()
         label_annotator = sv.LabelAnnotator()
 
-        logger.info(
-            f"Epoch {epoch}: Searching for detections in tiled dataset (limit: {self.search_limit}, threshold: {self.threshold})..."
-        )
+        logger.info(f"Epoch {epoch}: Searching for detections in tiled dataset...")
 
-        # Ensure model is in eval mode for visual assessment
-        self.model_wrapper.model.model.eval()
-
-        # Use a DataLoader for faster parallel image fetching
-        from torch.utils.data import DataLoader, Subset
-
-        search_subset = Subset(self.dataset, indices[: self.search_limit])
-        loader = DataLoader(search_subset, batch_size=4, num_workers=8, pin_memory=True)
-
-        pbar = tqdm(total=self.search_limit, desc=f"Epoch {epoch} search", leave=False)
-
-        for batch in loader:
+        for idx in indices[:search_limit]:
             try:
-                images_batch = batch["image"]  # (B, H, W, C) numpy
+                sample = self.dataset[idx]
+                image_np = sample["image"]  # H, W, C (RGB)
 
-                for i in range(len(images_batch)):
-                    image_np = images_batch[i].numpy()
+                # RFDETR.predict returns sv.Detections
+                detections = self.model_wrapper.predict(
+                    image_np, threshold=self.threshold
+                )
 
-                    # RFDETR.predict returns sv.Detections
-                    detections = self.model_wrapper.predict(
-                        image_np, threshold=self.threshold
+                if isinstance(detections, list):
+                    detections = detections[0]
+
+                if len(detections.xyxy) > 0:
+                    # Annotate image
+                    annotated_img = box_annotator.annotate(
+                        scene=image_np.copy(), detections=detections
+                    )
+                    labels = [f"score: {conf:.2f}" for conf in detections.confidence]
+                    annotated_img = label_annotator.annotate(
+                        scene=annotated_img, detections=detections, labels=labels
                     )
 
-                    if isinstance(detections, list):
-                        detections = detections[0]
+                    img_tensor = (
+                        torch.from_numpy(annotated_img).permute(2, 0, 1).float() / 255.0
+                    )
+                    flagged_tiles.append(img_tensor)
 
-                    if len(detections.xyxy) > 0:
-                        # Annotate image
-                        annotated_img = box_annotator.annotate(
-                            scene=image_np.copy(), detections=detections
-                        )
-                        labels = [
-                            f"score: {conf:.2f}" for conf in detections.confidence
-                        ]
-                        annotated_img = label_annotator.annotate(
-                            scene=annotated_img, detections=detections, labels=labels
-                        )
-
-                        img_tensor = (
-                            torch.from_numpy(annotated_img).permute(2, 0, 1).float()
-                            / 255.0
-                        )
-                        flagged_tiles.append(img_tensor)
-                        pbar.set_postfix(flagged=len(flagged_tiles))
-
-                    pbar.update(1)
-                    if len(flagged_tiles) >= self.num_flagged_to_log:
-                        break
-
-                if len(flagged_tiles) >= self.num_flagged_to_log:
+                if len(flagged_tiles) >= 16:
                     break
             except Exception as e:
-                logger.warning(f"Error processing visual evaluation batch: {e}")
+                logger.warning(f"Error processing visual tile {idx}: {e}")
                 continue
-        pbar.close()
 
         if flagged_tiles:
             logger.info(
@@ -249,10 +215,6 @@ class RFDETRMLFlowCallback:
 
             # log_image expects HWC
             mlflow.log_image(grid_np, artifact_file=f"detections/epoch_{epoch:03}.png")
-        else:
-            logger.info(
-                f"Epoch {epoch}: No detections found in {self.search_limit} tiles."
-            )
 
     def on_train_batch_start(self, batch_stats):
         pass
@@ -274,8 +236,32 @@ def main():
     input_json = maui_dolphins_dir / "all.json"
     images_source = maui_dolphins_dir / "all"
 
-    # Output split dataset
+    # 2. Slice dataset for training (small objects)
     processed_dir = base_dir / "data" / "processed"
+    tiled_dir = processed_dir / "maui63_dolphins_tiled"
+    tiled_json = tiled_dir / "sliced_annotations_coco.json"
+
+    if not tiled_json.exists():
+        logger.info("Producing tiles using SAHI for training (small objects)...")
+        from sahi.slicing import slice_coco
+
+        slice_coco(
+            coco_annotation_file_path=str(input_json),
+            image_dir=str(images_source),
+            output_coco_annotation_file_name="sliced_annotations",
+            output_dir=str(tiled_dir),
+            slice_height=640,
+            slice_width=640,
+            overlap_height_ratio=0.2,
+            overlap_width_ratio=0.2,
+            #verbose=True,
+        )
+    #"sliced_annotations.coco.json_coco.json"
+    # Point splitting logic to tiled dataset
+    input_json = tiled_json
+    images_source = tiled_dir
+
+    # 3. Split dataset for training
     split_dir = processed_dir / "maui63_dolphins_split"
 
     # Tiled evaluation data (as used in train_dino.py)
@@ -285,17 +271,17 @@ def main():
         logger.error(f"Input annotations not found at {input_json}")
         return
 
-    # 2. Split dataset for training
+    # 4. Split dataset for training
     split_coco_dataset(str(input_json), str(images_source), str(split_dir))
 
-    # 3. Initialize RF-DETR-Base model
+    # 5. Initialize RF-DETR-Base model
     # Switching to RFDETRBase as it uses patch_size=14 which more closely matches DINOv2 defaults.
     # Note: Pretrained weights are loaded from rf-detr-base.pth, which includes
     # the DINOv2 backbone fine-tuned for detection.
     logger.info("Initializing RF-DETR-Base model...")
     model = RFDETRBase()
 
-    # 4. Setup MLflow and Callbacks
+    # 6. Setup MLflow and Callbacks
     experiment_name = "maui63_rfdetr_dolphins"
     tracking_uri = "http://localhost:5000"
 
@@ -308,8 +294,6 @@ def main():
         else str(images_source),
         tile_size=640,
         threshold=0.3,
-        search_limit=200,
-        num_flagged_to_log=16,
     )
 
     # Add callbacks directly to the model instance
@@ -317,7 +301,7 @@ def main():
     model.callbacks["on_train_batch_start"].append(mlflow_callback.on_train_batch_start)
     model.callbacks["on_train_end"].append(mlflow_callback.on_train_end)
 
-    # 5. Start training
+    # 7. Start training
     logger.info("Starting training with MLflow logging...")
 
     with mlflow.start_run():
@@ -331,8 +315,7 @@ def main():
                 epochs=100,
                 imgsz=560,  # RF-DETR-Base default resolution
                 batch=4,  # Base is larger than Small, reducing batch size to avoid OOM
-                grad_accum_steps=1,
-                num_workers=16,
+                grad_accum_steps=4,
                 project="maui63_det",
                 name="rf-detr-base_dolphins",
                 exist_ok=True,
