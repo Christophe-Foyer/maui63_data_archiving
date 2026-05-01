@@ -73,6 +73,7 @@ dependencies = [
   "pycocotools",
   "roboflow",
   "albumentationsx",
+  "ipykernel>=6.31.0",
 ]
 
 [project.optional-dependencies]
@@ -93,6 +94,9 @@ ml = [
   "torchmetrics",
   "rfdetr",
   "sahi",
+]
+db = [
+  "psycopg2-binary",
 ]
 
 [tool.setuptools.packages.find]

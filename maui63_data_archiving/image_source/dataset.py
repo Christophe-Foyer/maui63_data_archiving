@@ -97,9 +97,12 @@ class FrameDataset(Dataset):
             x1, y1 = min(self.img_w, x1), min(self.img_h, y1)
 
             tile = frame[y0:y1, x0:x1, :]
+            tile_bbox = (x0, y0, x1, y1)
         else:
             tile = frame
-        return tile
+            tile_bbox = (0, 0, self.img_w, self.img_h)
+
+        return tile, tile_bbox
 
     def cache_all(self):
         """Pre-tiles all images and saves them to the cache directory."""
@@ -110,7 +113,7 @@ class FrameDataset(Dataset):
         for idx in tqdm(range(len(self))):
             cache_file = self.cache_dir / f"{idx:08d}.npy"
             if not cache_file.exists():
-                tile = self._get_tile(idx)
+                tile, _ = self._get_tile(idx)
                 np.save(cache_file, tile)
 
     def __getitem__(self, idx):
@@ -119,23 +122,19 @@ class FrameDataset(Dataset):
             if cache_file.exists():
                 try:
                     tile = np.load(cache_file)
+                    tile_bbox = np.load(cache_file.with_suffix(".npy"))
                 except Exception:
-                    tile = self._get_tile(idx)
+                    tile, tile_bbox = self._get_tile(idx)
                     np.save(cache_file, tile)
+                    np.save(cache_file.with_suffix(".npy"), tile_bbox)
             else:
-                tile = self._get_tile(idx)
+                tile, tile_bbox = self._get_tile(idx)
                 np.save(cache_file, tile)
+                np.save(cache_file.with_suffix(".npy"), tile_bbox)
         else:
-            tile = self._get_tile(idx)
+            tile, tile_bbox = self._get_tile(idx)
 
-        # TODO: This is problematic for the cut up images, need actual labels from CVAT/Seaspotter or similar
-        # If labels is an iterable use the index, if it's an int use that, if it's none return 0
-        label = (
-            self.labels[idx]
-            if isinstance(self.labels, (list, tuple))
-            else self.labels or 0
-        )
-        out = {"image": tile, "label": label}
+        out = {"image": tile, **({"tile_bbox": tile_bbox} if self.tile_size else {})}
 
         if self.transform:
             out = self.transform(**out)

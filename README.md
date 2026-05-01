@@ -48,17 +48,51 @@ convert_images(input_dir, "jxl_output_dir", converter_type="jxl", quality=100)
 ```
 
 ### Machine Learning
-Train the classifier using the provided script:
 
+**Training:**
 ```bash
-uv run python maui63_data_archiving/ml/train.py
+# DINOv3 classifier (binary object/no-object)
+uv run python scripts/train_dino.py
+
+# RF-DETR object detection
+uv run python scripts/train_rf_detr.py
 ```
 
-This script expects data in `data/external` by default.
+**Inference / Pre-labeling:**
+```bash
+# Run detection on folder or video, output COCO JSON
+uv run python scripts/run_inference.py path/to/images --output annotations.coco.json
+
+# With PostgreSQL storage
+uv run python scripts/run_inference.py path/to/video.mp4 --db postgresql://user:pass@host/db
+```
+
+**Dataset utilities:**
+```bash
+# Split COCO dataset into train/valid/test
+uv run python scripts/split_coco_dataset.py input.json images_dir output_dir
+```
+
+### Project Layout
+
+```
+maui63_data_archiving/
+├── maui63_data_archiving/   # Core package
+│   ├── converters/         # H.265, JPEG-XL
+│   ├── image_source/       # Folder, video, FrameDataset
+│   ├── ml/                 # Classification, detection, COCO dataset
+│   ├── pipelines/          # Inference, pre-labeling (Airflow-ready)
+│   ├── db/                 # PostgreSQL schema and repository
+│   └── utils/              # Dataset utilities (split_coco)
+├── scripts/                # CLI entry points
+├── notebooks/              # Experiments and investigations
+├── dags/                   # Airflow DAG placeholders
+└── data/                   # See data/README.md
+```
 
 ### Data
-The project uses COCO-formatted datasets.
-To download sample training data, you can refer to the links below or use your own dataset structure:
+The project uses COCO-formatted datasets. See `data/README.md` for directory layout.
+Download sample data via `scripts/download_datasets.py` or use:
 `data/external/{dataset_name}/{train,valid,test}/_annotations.coco.json`
 
 ## TODOs
