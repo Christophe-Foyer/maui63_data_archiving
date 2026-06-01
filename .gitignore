@@ -1,4 +1,3 @@
-# %%
 .git/
 .github/
 
@@ -176,6 +175,21 @@ tmp/
 test_data/
 log.txt
 output/
+results/
+
+# MLflow / experiment tracking
+mlruns/
+1/
+2/
+3/
+4/
+5/
+
+# Checkpoints
+checkpoints/
+
+# Generated artifacts
+*.pkl
 
 # Pytorch
 *.pth

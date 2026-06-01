@@ -247,9 +247,15 @@ def run_inference(
         )
     if pipeline_type == "classification":
         if model is None:
-            raise ValueError(
-                "Classification pipeline requires a model object. "
-                "Use CosineSimilarityClassifier with positive/negative refs."
+            if model_path is None:
+                raise ValueError(
+                    "Classification pipeline requires either a model object "
+                    "or model_path pointing to a DinoV3 checkpoint."
+                )
+            from maui63_data_archiving.ml.classifier import DinoV3TileClassifier
+            model = DinoV3TileClassifier(
+                checkpoint_path=model_path,
+                threshold=threshold,
             )
         return run_classification_inference(
             source_path=source_path,

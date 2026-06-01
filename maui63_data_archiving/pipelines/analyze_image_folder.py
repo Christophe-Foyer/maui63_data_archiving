@@ -299,32 +299,28 @@ if __name__ == "__main__":
         help="Model mode.",
     )
 
-    # args = parser.parse_args() # Uncomment for CLI use
-
-    # Example Mock usage:
-    class MockDolphinDetector:
-        def predict(self, image):
-            # Simulate a detection in the center of the tile
-            h, w = image.shape[:2]
-            return [
-                {
-                    "bbox": [w // 4, h // 4, 3 * w // 4, 3 * h // 4],
-                    "score": 0.95,
-                    "category_id": 0,
-                }
-            ]
-
     args = parser.parse_args()
+
+    from maui63_data_archiving.ml.detection import RFDETRDetector
+    from maui63_data_archiving.ml.cosine_sim import CosineSimilarityClassifier
+
+    if args.mode == "detection":
+        model = RFDETRDetector()
+        is_classification = False
+        category_mapping = {0: "marine_mammal"}
+    else:
+        model = CosineSimilarityClassifier()
+        is_classification = True
+        category_mapping = {0: "positive"}
 
     output = analyze_single_image(
         image_path=args.image,
-        model_instance=MockDolphinDetector(),
+        model_instance=model,
+        is_classification=is_classification,
         output_dir=args.output,
         tile_size=args.tile_size,
         visualize_type=args.type,
-        is_classification=args.mode == "classification",
+        category_mapping=category_mapping,
     )
 
-    print(output)
-
-    # To run: uv run python -m maui63_data_archiving.pipelines.analyze_image_folder --image sample.jpg
+    print(f"Detections: {output['summary']['num_detections']}")

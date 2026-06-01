@@ -15,7 +15,7 @@ name = "maui63_data_archiving"
 version = "0.0.1"  # REQUIRED, although can be dynamic
 
 # https://packaging.python.org/specifications/core-metadata/#summary
-description = "A better way to store image sequences"
+description = "Marine mammal detection pipeline for aerial imagery"
 
 # This field corresponds to the "Description" metadata field:
 # https://packaging.python.org/specifications/core-metadata/#description-optional
@@ -27,7 +27,7 @@ requires-python = ">=3.9"
 # https://packaging.python.org/en/latest/specifications/core-metadata/#license
 license = {file = "LICENSE.txt"}
 
-keywords = ["compression", "lossless", "image", "video"]
+keywords = ["marine mammals", "aerial imagery", "object detection", "DINO", "computer vision"]
 authors = [
   {name = "Christophe Foyer", email = "christophe@cfoyer.com" }
 ]
@@ -44,8 +44,9 @@ classifiers = [
   "Development Status :: 3 - Alpha",
 
   # Indicate who your project is intended for
-  "Intended Audience :: Developers",
-  "Topic :: Software Development :: Build Tools",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Image Recognition",
 
   # Pick your license as you wish
   "License :: OSI Approved :: MIT License",
@@ -94,6 +95,8 @@ ml = [
   "torchmetrics",
   "rfdetr",
   "sahi",
+  "plotly",
+  "umap-learn",
 ]
 db = [
   "psycopg2-binary",

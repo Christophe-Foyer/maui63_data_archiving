@@ -273,7 +273,397 @@ class CocoDataset(torch.utils.data.Dataset):
         return result
 
 
+# class TiledCocoDataset(torch.utils.data.Dataset):
+#     """
+#     Tiles full images from a COCO dataset at load time.
+
+#     Unlike CocoDataset (which assumes images are already tile-sized), this class
+#     slices each source image into a grid of fixed-size tiles and assigns a binary
+#     label per tile based on annotation overlap.  Tile coordinates are preserved in
+#     each sample so results can be localized back to the source image.
+
+#     Designed as a drop-in for CocoDataset in visualization and training pipelines
+#     when the raw data consists of large aerial/drone frames rather than pre-tiled
+#     images.
+
+#     Args:
+#         dataset_dir: Directory containing images and _annotations.coco.json.
+#         tile_size: Edge length (px) of each square tile.
+#         overlap_ratio: Fractional overlap between adjacent tiles (0 = no overlap).
+#         annotations_file: COCO annotation filename.
+#         transforms: Albumentations transform applied to each tile.
+#         min_annotation_overlap: Fraction of an annotation's area that must fall
+#             inside a tile for the tile to be labelled positive.  Avoids labelling
+#             tiles that barely clip a bbox.
+#     """
+
+#     def __init__(
+#         self,
+#         dataset_dir: str,
+#         tile_size: int = 640,
+#         overlap_ratio: float = 0.1,
+#         annotations_file: str = "_annotations.coco.json",
+#         transforms=None,
+#         min_annotation_overlap: float = 0.1,
+#     ):
+#         self.dataset_dir = dataset_dir
+#         self.tile_size = tile_size
+#         self.overlap_ratio = overlap_ratio
+#         self.transforms = transforms
+#         self.min_overlap = min_annotation_overlap
+
+#         self.coco = COCO(os.path.join(dataset_dir, annotations_file))
+#         self._img_ids = list(self.coco.imgs.keys())
+
+#         # Pre-compute tile list: (img_id, x0, y0, x1, y1, tx, ty)
+#         self._tiles: list = []
+#         self._labels: list = []
+#         self._build_index()
+
+#     def _build_index(self):
+#         for img_id in self._img_ids:
+#             info = self.coco.loadImgs(img_id)[0]
+#             W, H = info["width"], info["height"]
+#             anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id))
+#             # Filter degenerate annotations (zero-area) before any area calculations
+#             anns = [a for a in anns if a.get("bbox") and a["bbox"][2] > 0 and a["bbox"][3] > 0]
+
+#             for tile_box in self._tile_bboxes(W, H):
+#                 x0, y0, x1, y1, tx, ty = tile_box
+#                 label = 1.0 if self._tile_has_annotation(x0, y0, x1, y1, anns) else 0.0
+#                 self._tiles.append((img_id, x0, y0, x1, y1, tx, ty))
+#                 self._labels.append(label)
+
+#     def _tile_bboxes(self, W: int, H: int):
+#         stride = max(1, int(self.tile_size * (1 - self.overlap_ratio)))
+#         results = []
+#         ty = 0
+#         y = 0
+#         while True:
+#             tx = 0
+#             x = 0
+#             while True:
+#                 x0, y0 = x, y
+#                 x1, y1 = min(x + self.tile_size, W), min(y + self.tile_size, H)
+#                 results.append((x0, y0, x1, y1, tx, ty))
+#                 if x1 == W:
+#                     break
+#                 x = min(x + stride, W - self.tile_size)
+#                 tx += 1
+#             if y1 == H:
+#                 break
+#             y = min(y + stride, H - self.tile_size)
+#             ty += 1
+#         return results
+
+#     def _tile_has_annotation(self, x0: int, y0: int, x1: int, y1: int, anns: list) -> bool:
+#         tw, th = x1 - x0, y1 - y0
+#         for ann in anns:
+#             ax, ay, aw, ah = ann["bbox"]
+#             ix0 = max(x0, ax)
+#             iy0 = max(y0, ay)
+#             ix1 = min(x1, ax + aw)
+#             iy1 = min(y1, ay + ah)
+#             if ix1 > ix0 and iy1 > iy0:
+#                 intersection = (ix1 - ix0) * (iy1 - iy0)
+#                 ann_area = aw * ah
+#                 if intersection / ann_area >= self.min_overlap:
+#                     return True
+#         return False
+
+#     def __len__(self) -> int:
+#         return len(self._tiles)
+
+#     def __getitem__(self, idx: int) -> dict:
+#         img_id, x0, y0, x1, y1, tx, ty = self._tiles[idx]
+#         info = self.coco.loadImgs(img_id)[0]
+#         img_path = os.path.join(self.dataset_dir, info["file_name"])
+
+#         img = cv2.imread(img_path)
+#         if img is None:
+#             raise FileNotFoundError(f"Cannot load: {img_path}")
+#         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+#         tile = img[y0:y1, x0:x1]
+
+#         # Pad edge tiles to full tile_size so batch shapes are consistent
+#         pad_h = self.tile_size - tile.shape[0]
+#         pad_w = self.tile_size - tile.shape[1]
+#         if pad_h > 0 or pad_w > 0:
+#             tile = np.pad(tile, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
+
+#         if self.transforms is not None:
+#             tile = self.transforms(image=tile)["image"]
+
+#         return {
+#             "image": tile,
+#             "image_id": img_id,
+#             "source_file": info["file_name"],
+#             "bbox": {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0},
+#             "tile_x": tx,
+#             "tile_y": ty,
+#             "source_width": info["width"],
+#             "source_height": info["height"],
+#             "bboxes": [],
+#         }
+
+#     @property
+#     def ids(self):
+#         return list(range(len(self._tiles)))
+
+#     @property
+#     def labels(self) -> list:
+#         return self._labels
+
+
 # %%
+
+
+def find_split(dataset_root, split: str):
+    """
+    Locate the image directory and annotation file for a given split.
+
+    Supports two on-disk layouts:
+
+    Layout A — Roboflow/pre-tiled (annotations inside split dir):
+        {root}/{split}/_annotations.coco.json
+        {root}/{split}/<images>
+
+    Layout B — Raw aerial frames (annotations at dataset root):
+        {root}/{split}.json
+        {root}/{split}/<images>
+
+    Returns (image_dir: str, annotations_file: str) or None if no data found.
+    The annotations_file is relative to image_dir, so it can be passed directly
+    to CocoDataset or TiledCocoDataset.
+    """
+    root = Path(dataset_root)
+    split_dir = root / split
+
+    if (split_dir / "_annotations.coco.json").exists():
+        return str(split_dir), "_annotations.coco.json"
+
+    if (root / f"{split}.json").exists() and split_dir.is_dir():
+        # "../{split}.json" resolves correctly via os.path.join(split_dir, ...)
+        return str(split_dir), f"../{split}.json"
+
+    return None
+
+
+def detect_nonstandard_splits(dataset_root):
+    """
+    Return split names present in dataset_root that are not train/valid/test.
+
+    Checks both Layout A ({split}/_annotations.coco.json) and
+    Layout B ({split}.json + {split}/ directory).
+    """
+    standard = {"train", "valid", "test"}
+    root = Path(dataset_root)
+    found = set()
+    for d in root.iterdir():
+        if d.is_dir() and d.name not in standard:
+            if (d / "_annotations.coco.json").exists():
+                found.add(d.name)
+    for j in root.glob("*.json"):
+        name = j.stem
+        if name not in standard and (root / name).is_dir():
+            found.add(name)
+    return sorted(found)
+
+
+def split_dataset(
+    dataset_root,
+    source_split: str,
+    ratios: tuple = (0.8, 0.1, 0.1),
+    seed: int = 42,
+    target_splits: tuple = ("train", "valid", "test"),
+):
+    """
+    Randomly split a COCO dataset into train/valid/test and write the results to disk.
+
+    Writes {root}/{split}/_annotations.coco.json for each target split.
+    Image file_names in each JSON are relative paths back to the source image
+    directory (e.g. ../all/img.jpg), so CocoDataset can resolve them without
+    copying or symlinking any files.
+
+    The split is stratified: positive images (with annotations) are distributed
+    proportionally across splits so each split has a representative class balance.
+
+    Args:
+        dataset_root: Path to the dataset root directory.
+        source_split: Name of the existing split to divide (e.g. "all").
+        ratios: Fractional sizes for each target split (must sum to 1).
+        seed: Random seed for reproducibility.
+        target_splits: Names of the output splits.
+
+    Returns:
+        dict mapping split name → number of images written.
+    """
+    import random
+    from collections import defaultdict
+
+    root = Path(dataset_root)
+    result = find_split(root, source_split)
+    if result is None:
+        raise ValueError(f"Source split '{source_split}' not found in {root}")
+
+    image_dir, annotations_file = result
+    ann_path = (Path(image_dir) / annotations_file).resolve()
+    data = json.loads(ann_path.read_text())
+
+    images = data["images"]
+    annotations = data.get("annotations", [])
+    categories = data.get("categories", [])
+
+    annotated_ids = {ann["image_id"] for ann in annotations}
+    pos_imgs = [img for img in images if img["id"] in annotated_ids]
+    neg_imgs = [img for img in images if img["id"] not in annotated_ids]
+
+    rng = random.Random(seed)
+    rng.shuffle(pos_imgs)
+    rng.shuffle(neg_imgs)
+
+    ann_by_image: dict = defaultdict(list)
+    for ann in annotations:
+        ann_by_image[ann["image_id"]].append(ann)
+
+    # Relative path from any target split subdir (e.g. {root}/train/) to
+    # the source image directory (e.g. {root}/all/), used in file_name fields.
+    source_image_dir = Path(image_dir).resolve()
+
+    counts: dict = {}
+    for split_name, ratio in zip(target_splits, ratios):
+        split_dir = root / split_name
+        split_dir.mkdir(exist_ok=True)
+
+        rel_prefix = os.path.relpath(source_image_dir, split_dir.resolve())
+
+        # Take proportional slices of positives and negatives separately
+        n_pos = round(len(pos_imgs) * ratio)
+        n_neg = round(len(neg_imgs) * ratio)
+
+        split_images = pos_imgs[:n_pos] + neg_imgs[:n_neg]
+        # Pre-compute per-split sizes from original totals so rounding errors
+    # don't compound across iterations.
+    total_pos, total_neg = len(pos_imgs), len(neg_imgs)
+    pos_sizes, neg_sizes = [], []
+    for i, ratio in enumerate(ratios):
+        if i < len(ratios) - 1:
+            pos_sizes.append(round(total_pos * ratio))
+            neg_sizes.append(round(total_neg * ratio))
+        else:
+            pos_sizes.append(total_pos - sum(pos_sizes))
+            neg_sizes.append(total_neg - sum(neg_sizes))
+
+    pos_cursor, neg_cursor = 0, 0
+    for split_name, n_pos, n_neg, split_dir_path in zip(
+        target_splits, pos_sizes, neg_sizes,
+        [root / s for s in target_splits]
+    ):
+        split_dir_path.mkdir(exist_ok=True)
+        rel_prefix = os.path.relpath(source_image_dir, split_dir_path.resolve())
+
+        split_images = (
+            pos_imgs[pos_cursor : pos_cursor + n_pos]
+            + neg_imgs[neg_cursor : neg_cursor + n_neg]
+        )
+        pos_cursor += n_pos
+        neg_cursor += n_neg
+
+        split_anns = []
+        for img in split_images:
+            split_anns.extend(ann_by_image[img["id"]])
+
+        adjusted_images = []
+        for img in split_images:
+            img = img.copy()
+            img["file_name"] = str(Path(rel_prefix) / img["file_name"])
+            adjusted_images.append(img)
+
+        out_path = split_dir_path / "_annotations.coco.json"
+        out_path.write_text(
+            json.dumps({"images": adjusted_images, "annotations": split_anns,
+                        "categories": categories})
+        )
+        counts[split_name] = len(adjusted_images)
+        print(f"  {split_name}: {len(adjusted_images)} images, "
+              f"{len(split_anns)} annotations → {out_path}")
+
+    return counts
+
+
+def tile_coco_with_sahi(
+    ann_path,
+    image_dir: str,
+    output_dir: str,
+    tile_size: int = 640,
+    overlap_ratio: float = 0.1,
+    min_visibility: float = 0.1,
+) -> str:
+    """
+    Tile a COCO dataset using SAHI slice_coco and write results to output_dir.
+
+    Filters zero-area annotations before slicing to avoid the ZeroDivisionError
+    in sahi/slicing.py:138 (area / coco_annotation.area when area==0).
+
+    Args:
+        ann_path: Path to the COCO JSON (absolute, or resolved before calling).
+        image_dir: Directory containing the source images referenced by ann_path.
+        output_dir: Destination for tiled images + _annotations.coco.json.
+        tile_size: Tile edge length in pixels.
+        overlap_ratio: Fractional tile overlap (applied to both axes).
+        min_visibility: Min fraction of an annotation's area that must fall
+            inside a tile for the annotation to be kept.
+
+    Returns:
+        output_dir (str) — ready to pass to CocoDataset.
+    """
+    import tempfile
+
+    from sahi.slicing import slice_coco
+
+    ann_path = Path(ann_path).resolve()
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    data = json.loads(ann_path.read_text())
+    n_before = len(data.get("annotations", []))
+    data["annotations"] = [
+        a
+        for a in data.get("annotations", [])
+        if a.get("bbox") and a["bbox"][2] > 0 and a["bbox"][3] > 0
+    ]
+    if n_before != len(data["annotations"]):
+        print(f"  Filtered {n_before - len(data['annotations'])} zero-area annotations")
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, dir=output_dir
+    ) as f:
+        json.dump(data, f)
+        filtered_ann = Path(f.name)
+
+    try:
+        # SAHI appends "_coco.json" to whatever name is given, so pass a plain stem.
+        # Capture the return value to get the actual save path, then rename to the
+        # standard _annotations.coco.json that CocoDataset expects.
+        _, save_path = slice_coco(
+            coco_annotation_file_path=str(filtered_ann),
+            image_dir=image_dir,
+            output_coco_annotation_file_name="annotations",
+            output_dir=output_dir,
+            slice_height=tile_size,
+            slice_width=tile_size,
+            overlap_height_ratio=overlap_ratio,
+            overlap_width_ratio=overlap_ratio,
+            min_area_ratio=min_visibility,
+            ignore_negative_samples=False,
+            verbose=False,
+        )
+        # save_path → output_dir/annotations_coco.json; rename to standard name
+        Path(save_path).rename(Path(output_dir) / "_annotations.coco.json")
+    finally:
+        filtered_ann.unlink(missing_ok=True)
+
+    return output_dir
 
 
 def merge_coco_datasets(dataset_dirs, output_dir):
